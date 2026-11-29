@@ -120,3 +120,8 @@ class ReliableLayer:
             handler = self.handlers.get(p["ptype"])
             if handler:
                 handler(p, addr)
+
+        def broadcast_reliable(self, ptype, payload):
+            for peer_id in list(self.channels):
+                if not self.channels[peer_id].failed:
+                    self.send_reliable(peer_id, ptype, payload)
