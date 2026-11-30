@@ -29,6 +29,7 @@ class ReliableLayer:
         self.channels = {}
         self.lock = threading.Lock()
         self.handlers = {}
+        self.on_channel_failed = None
         udp.on_receive = self.on_packet
 
         def loop():
@@ -58,6 +59,7 @@ class ReliableLayer:
             channel.pending = [seq, ptype, payload, time.time()]
 
     def check_timeouts(self):
+        just_failed = []
         with self.lock:
             for channel in self.channels.values():
                 if channel.failed or channel.pending is None:
@@ -69,11 +71,16 @@ class ReliableLayer:
                 if channel.retries >= RETRY_MAX:
                     channel.failed = True
                     channel.pending = None
+                    just_failed.append(channel.peer_id)
                     continue
                 channel.rto = min(channel.rto * 2, RTO_MAX)
                 data = pack_packet(ptype, 2, self.session_id, self.my_id, seq, channel.last_delivered, payload)
                 self.udp.send_to(channel.addr, data)
                 channel.pending[3] = time.time()
+        
+        for peer_id in just_failed:
+            if self.on_channel_failed:
+                self.on_channel_failed(peer_id)
 
     def register (self, ptype, handler):
         self.handlers[ptype] = handler
@@ -125,3 +132,8 @@ class ReliableLayer:
         for peer_id in list(self.channels):
             if not self.channels[peer_id].failed:
                 self.send_reliable(peer_id, ptype, payload)
+    
+    def send_unreliable(self, peer_id, ptype, payload):
+        channel = self.channels[peer_id]
+        data = pack_packet(ptype, 0, self.session_id, self.my_id, 0, 0, payload)
+        self.udp.send_to(channel.addr, data)
