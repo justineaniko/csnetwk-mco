@@ -84,14 +84,24 @@ def run_simulation():
     rep_bob = consensus_bob.generate_local_score_report()
     rep_charlie = consensus_charlie.generate_local_score_report()
 
+    # SCORE_REPORT is flat and carries only the sender's own score (RFC 7WD-1 §8.3)
+    assert set(rep_bob) == {"military", "treasury", "wonder", "civilian", "scientific",
+                            "commercial", "guilds", "total"}
+    assert rep_bob["scientific"] == 13
+
     # Simulate network reception at Alice's node
-    consensus_alice.register_peer_score_report("peer_bob", rep_bob["scores"])
-    consensus_alice.register_peer_score_report("peer_charlie", rep_charlie["scores"])
+    consensus_alice.register_peer_score_report("peer_bob", rep_bob)
+    consensus_alice.register_peer_score_report("peer_charlie", rep_charlie)
 
     ok_consensus, msg, game_end = consensus_alice.check_consensus()
     print(f"\n[Final Consensus] Status: {msg}")
     assert ok_consensus
-    assert game_end["standings"][0]["breakdown"]["science"] == 13
+    assert set(game_end) == {"winner_seat", "final_scores"}
+    assert all(set(r) == {"seat", "total", "coins"} for r in game_end["final_scores"])
+
+    # A tampered report is caught by the cross-check
+    consensus_alice.register_peer_score_report("peer_charlie", dict(rep_charlie, total=rep_charlie["total"] + 5))
+    assert consensus_alice.check_consensus()[0] is False
     print(json.dumps(game_end, indent=2))
     print("\n=== ALL TESTS PASSED SUCCESSFULLY! ===")
 

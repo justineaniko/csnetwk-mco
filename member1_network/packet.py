@@ -5,7 +5,7 @@ HEADER_FORMAT = "!BBBB16sHHII"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 
 def pack_packet(ptype, flags, session_id, sender_id, seq, ack, payload):
-    payload_bytes = json.dumps(payload).encode('utf-8')
+    payload_bytes = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     header = struct.pack(HEADER_FORMAT, 1, ptype, flags, 0, session_id, sender_id, len(payload_bytes), seq, ack)
     return header + payload_bytes
 
@@ -32,6 +32,7 @@ def unpack_packet(data):
     }
 
 TYPE_NAMES = {
+    0x00: "ACK",
     0x01: "LOBBY_PRESENCE", 0x02: "LOBBY_LEAVE", 0x03: "LOBBY_START_VOTE",
     0x04: "LOBBY_START_ACK", 0x05: "HELLO", 0x06: "HELLO_ACK",
     0x07: "SEED_COMMIT", 0x08: "SEED_REVEAL", 0x09: "RING_CONFIRM",

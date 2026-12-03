@@ -58,7 +58,9 @@ class RandomnessCeremony:
         self.my_nonce_hex = os.urandom(32).hex()
         self.my_commitment_hex = sha256_hex(bytes.fromhex(self.my_nonce_hex))
         self.commits: dict[int, str] = {self.my_peer_id: self.my_commitment_hex}
-        self.reveals: dict[int, str] = {}
+        # A peer's own nonce counts as revealed: it is never sent back to itself.
+        self.reveals: dict[int, str] = {self.my_peer_id: self.my_nonce_hex}
+        self.reveal_started_at: float | None = None  # when the reveal barrier began (all commits in)
         self.shared_seed: bytes | None = None
         self.derived_state: dict | None = None
 

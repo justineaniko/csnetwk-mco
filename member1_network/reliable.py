@@ -92,6 +92,8 @@ class ReliableLayer:
     def on_packet(self, pkt, addr):
         to_deliver = []
         with self.lock: 
+            if pkt["session_id"] != self.session_id:
+                return
             channel = self.channels.get(pkt["sender_id"])
             if channel is None:
                 return
@@ -126,7 +128,10 @@ class ReliableLayer:
         for p in to_deliver:
             handler = self.handlers.get(p["ptype"])
             if handler:
-                handler(p, addr)
+                try:
+                    handler(p, addr)
+                except Exception as e:
+                    print("[handler error]", type(e).__name__, e)
 
     def broadcast_reliable(self, ptype, payload):
         for peer_id in list(self.channels):

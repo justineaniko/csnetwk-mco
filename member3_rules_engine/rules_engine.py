@@ -3,7 +3,7 @@ rules_engine.py - Core game rules validation, neighbor resource trading, and mil
 Handles actions: BUILD_CARD, BUILD_WONDER, DISCARD, and AGE_END.
 """
 from typing import Dict, List, Tuple
-from cards_db import get_card
+from cards_db import get_card, card_id_from_name
 from player_state import PlayerState
 
 
@@ -38,12 +38,15 @@ def _find_cheapest_trade(
     required_resources: Dict[str, int],
     player: PlayerState,
     left_neighbor: PlayerState,
-    right_neighbor: PlayerState
+    right_neighbor: PlayerState,
+    plan_out: list = None,
 ) -> Tuple[bool, int, int, int]:
     """
     Finds the cheapest way for a player to pay `required_resources` by combining
     their own production and purchasing missing resources from `left_neighbor` and `right_neighbor`.
     Returns: (is_possible: bool, total_coins_needed: int, pay_left: int, pay_right: int)
+    If `plan_out` is a list, the purchases of the cheapest solution are appended to it as
+    {"side": "LEFT"|"RIGHT", "resource": str, "qty": int, "price_per_unit": int}.
     """
     own_providers = player.get_resource_providers(only_tradable=False)
     if _can_satisfy_resources(required_resources, own_providers):
@@ -72,7 +75,7 @@ def _find_cheapest_trade(
                 and _can_satisfy_resources(left_req, left_providers)
                 and _can_satisfy_resources(right_req, right_providers)
             ):
-                best_solution = (total, pay_l, pay_r)
+                best_solution = (total, pay_l, pay_r, dict(left_req), dict(right_req))
             return
 
         r = res_keys[idx]
@@ -89,6 +92,11 @@ def _find_cheapest_trade(
 
     if best_solution is None:
         return False, 0, 0, 0
+    if plan_out is not None:
+        for side, req, price in (("LEFT", best_solution[3], left_cost_per_res), ("RIGHT", best_solution[4], right_cost_per_res)):
+            for r in res_keys:
+                if req.get(r, 0) > 0:
+                    plan_out.append({"side": side, "resource": r, "qty": req[r], "price_per_unit": price[r]})
     return True, best_solution[0], best_solution[1], best_solution[2]
 
 
@@ -309,10 +317,72 @@ class GameRulesEngine:
         elif etype == "DYNAMIC_WONDER":
             player.coins += player.wonder_stages_built * eff["coins"]
 
+    # ------------------------------------------------------------------
+    # Helpers used by the network layer (Member 4 / main.py)
+    # ------------------------------------------------------------------
+    def _peer(self, seat_or_peer):
+        """Accepts a seat number (int) or a peer id string."""
+        return self.seat_order[seat_or_peer] if isinstance(seat_or_peer, int) else seat_or_peer
+
+    def _card_id(self, card):
+        """Accepts an engine id or a card name from the wire (resolved for the current Age)."""
+        from cards_db import CARDS
+        return card if card in CARDS else card_id_from_name(card, self.current_age)
+
+    def is_valid_free_build(self, seat_or_peer, card) -> bool:
+        """RFC 7WD-1 §7.8 step 5: a BUILD announced with zero cost_paid is legal only if the
+        card really costs nothing for this player right now (a chain prerequisite is
+        owned, or no coins are due and its own production covers every resource)."""
+        try:
+            pid, cid = self._peer(seat_or_peer), self._card_id(card)
+        except (ValueError, IndexError):
+            return False
+        ok, _, pay = self.validate_action(pid, "BUILD_CARD", cid)
+        return ok and pay["bank_cost"] == 0 and pay["pay_left"] == 0 and pay["pay_right"] == 0
+
+    def trade_plan(self, seat_or_peer, action: str, card=None) -> List[dict]:
+        """Resources this player must buy for a BUILD / WONDER_STAGE, from the cheapest
+        split: [{"side": "LEFT"|"RIGHT", "resource", "qty", "price_per_unit"}]. Empty if none."""
+        pid = self._peer(seat_or_peer)
+        player = self.players[pid]
+        left_n, right_n = self.get_neighbors(pid)
+        if action in ("BUILD", "BUILD_CARD"):
+            cid = self._card_id(card)
+            ok, _, pay = self.validate_action(pid, "BUILD_CARD", cid)
+            if not ok or pay.get("free_via_chain"):
+                return []
+            need = get_card(cid)["cost"].get("resources", {})
+        elif action in ("WONDER_STAGE", "BUILD_WONDER"):
+            stages = player.wonder_data["stages"]
+            if player.wonder_stages_built >= len(stages):
+                return []
+            need = stages[player.wonder_stages_built]["cost"]
+        else:
+            return []
+        plan = []
+        _find_cheapest_trade(need, player, left_n, right_n, plan_out=plan)
+        return plan
+
+    def resource_offer(self, seller, buyer, resource: str) -> Tuple[int, int]:
+        """RFC 7WD-1 §7.9, computed by the SELLER: (qty_available, price_per_unit). The price is
+        1 if the buyer owns a discount for this resource in the seller's direction, else 2."""
+        seller_p, buyer_p = self.players[self._peer(seller)], self.players[self._peer(buyer)]
+        qty = sum(max(opt.get(resource, 0) for opt in options)
+                  for options in seller_p.get_resource_providers(only_tradable=True))
+        left_n, right_n = self.get_neighbors(buyer_p.peer_id)
+        side = "LEFT" if left_n.peer_id == seller_p.peer_id else "RIGHT"
+        price = 1 if resource in buyer_p.get_trade_discounts()[side] else 2
+        return qty, price
+
+    def age_end_payload(self, seat_or_peer, age: int) -> dict:
+        """AGE_END wire payload (§8.3): this peer's own total shields."""
+        return {"age": age, "shields": self.players[self._peer(seat_or_peer)].get_total_shields()}
+
     def resolve_age_end(self) -> dict:
         """
-        Resolves military conflicts at the end of the current Age (1, 2, or 3)
-        and returns the payload ready for the `AGE_END` network message.
+        Resolves military conflicts at the end of the current Age (1, 2, or 3) for every
+        player and returns the results (for display). The AGE_END network message itself
+        is `age_end_payload(...)`, which has the spec shape {age, shields}.
         """
         victory_points_by_age = {1: 1, 2: 3, 3: 5}
         win_pts = victory_points_by_age[self.current_age]
