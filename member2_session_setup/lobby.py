@@ -65,11 +65,15 @@ class LobbyManager:
     closed: bool = False
     manifest: SessionManifest | None = None
 
+    forced_vote_at: float | None = None
+
     def __post_init__(self) -> None:
         self.session_id = derive_session_id_bytes(self.room_code)
         now = time.monotonic()
-        self.started_at = now
-        self.last_roster_change = now
+        if not self.started_at:
+            self.started_at = now
+        if not self.last_roster_change:
+            self.last_roster_change = now
         self.roster[self.lobby_peer_id] = LobbyEntry(
             lobby_peer_id=self.lobby_peer_id,
             display_name=self.display_name,
@@ -119,12 +123,22 @@ class LobbyManager:
         self.vote_acks.clear()
 
     def handle_start_vote(self, payload: dict) -> dict | None:
+        """Return the LOBBY_START_ACK payload to broadcast, or None if our roster disagrees."""
+        proposed = sorted(payload.get("participants", []))
+        ack = {"participants_hash": compute_participants_hash(proposed),
+               "lobby_peer_id": self.lobby_peer_id}   # extra field (allowed by §8.3) naming the sender
         if self.closed:
+            # Already closed: keep re-ACKing the same list so peers that missed an ACK can close.
+            if self.manifest and proposed == sorted(self.manifest.id_by_lobby_id):
+                return ack
             return None
-        proposed = payload.get("participants", [])
-        if sorted(proposed) == self.sorted_lobby_ids():
-            return {"participants_hash": compute_participants_hash(proposed)}
-        return None
+        if proposed != self.sorted_lobby_ids():
+            return None
+        if self.active_vote_participants != proposed:
+            # Start tracking this vote even if we did not propose it ourselves.
+            self.active_vote_participants = proposed
+            self.vote_acks = {self.lobby_peer_id}
+        return ack
 
     def handle_start_ack(self, payload: dict) -> bool:
         """return true if the vote is now complete and the manifest is built, false otherwise."""
@@ -134,15 +148,11 @@ class LobbyManager:
         if payload.get("participants_hash") != expected_hash:
             return False
 
-        # Count the ack for the explicit lobby_peer_id if present, otherwise count one ack for any unacknowledged participant
-        explicit_id = payload.get("lobby_peer_id")
-        if explicit_id and explicit_id in self.active_vote_participants:
-            self.vote_acks.add(explicit_id)
-        else:
-            for pid in self.active_vote_participants:
-                if pid not in self.vote_acks:
-                    self.vote_acks.add(pid)
-                    break
+        # Count each participant once, by the lobby_peer_id the ACK names. An ACK that
+        # doesn't name its sender can't be attributed, so it isn't counted.
+        sender = payload.get("lobby_peer_id")
+        if sender in self.active_vote_participants:
+            self.vote_acks.add(sender)
 
         if set(self.active_vote_participants).issubset(self.vote_acks):
             self._build_manifest(self.active_vote_participants)
@@ -211,11 +221,14 @@ class LobbyManager:
         if (now - self.started_at) >= T_LOBBY_TIMEOUT:
             if count >= MIN_PLAYERS and not self.forced_vote_used:
                 self.forced_vote_used = True
+                self.forced_vote_at = now
                 self.active_vote_participants = current_ids
                 self.vote_acks = {self.lobby_peer_id}
                 self.last_vote_at = now
                 actions.append(("BROADCAST_VOTE", {"participants": current_ids}))
                 return actions
+            if self.forced_vote_at is not None and (now - self.forced_vote_at) < T_LOBBY_QUIET:
+                return actions        # the forced vote's one round is still collecting ACKs
             actions.append(("BROADCAST_LEAVE", {"lobby_peer_id": self.lobby_peer_id}))
             actions.append(("LEAVE_TO_IDLE", {}))
             return actions

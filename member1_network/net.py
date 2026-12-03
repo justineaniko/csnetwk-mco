@@ -28,17 +28,25 @@ class UdpSocket:
     def start_receiving(self):
         def loop():
              while True:
-                  data, addr = self.sock.recvfrom(2048)
+                  try:
+                       data, addr = self.sock.recvfrom(2048)
+                  except ConnectionResetError:
+                       continue          # Windows: an earlier send hit a closed port
+                  except OSError:
+                       break             # socket was closed
                   pkt = unpack_packet(data)
                   if pkt is None:
                        continue
                   self.log("RECV", pkt, addr)
-                  if self.on_receive:
-                       self.on_receive(pkt, addr)
-                       continue
-                  handler = self.handlers.get(pkt["ptype"])
-                  if handler:
-                       handler(pkt, addr)
+                  try:
+                       if self.on_receive:
+                            self.on_receive(pkt, addr)
+                            continue
+                       handler = self.handlers.get(pkt["ptype"])
+                       if handler:
+                            handler(pkt, addr)
+                  except Exception as e:
+                       print("[handler error]", type(e).__name__, e)
         threading.Thread(target=loop, daemon=True).start()
 
     def register(self, ptype, handler):

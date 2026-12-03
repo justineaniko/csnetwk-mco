@@ -3,7 +3,7 @@ scoring.py - Calculation of all 7 scoring categories in 7 Wonders and end-of-gam
 (`SCORE_REPORT` and `GAME_END` per RFC 7WD-1).
 """
 import itertools
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 from cards_db import get_card
 from player_state import PlayerState
 from rules_engine import GameRulesEngine
@@ -181,6 +181,16 @@ def _compute_guilds_points(
     return pts
 
 
+SCORE_FIELDS = ("military", "treasury", "wonder", "civilian", "scientific", "commercial", "guilds")
+
+
+def score_report_payload(score: dict) -> dict:
+    """SCORE_REPORT wire payload (RFC 7WD-1 §8.3): flat, this peer's own score only."""
+    report = {f: score["science" if f == "scientific" else f] for f in SCORE_FIELDS}
+    report["total"] = sum(report.values())
+    return report
+
+
 class EndGameConsensusManager:
     """
     Manages generation of the `SCORE_REPORT` message, cross-peer consensus verification,
@@ -192,23 +202,18 @@ class EndGameConsensusManager:
         self.local_peer_id = local_peer_id
         self.received_reports: Dict[str, dict] = {}
 
+    def compute_score(self, peer_id: str) -> dict:
+        player = self.engine.players[peer_id]
+        left_n, right_n = self.engine.get_neighbors(peer_id)
+        return calculate_player_score(player, left_n, right_n)
+
     def generate_local_score_report(self) -> dict:
         """
-        Computes the complete score table for all players and formats
-        the dictionary ready to be serialized as JSON in a `SCORE_REPORT` packet.
+        Computes this player's own score and formats it as the flat dictionary
+        ready to be serialized as JSON in a `SCORE_REPORT` packet (RFC 7WD-1 §8.3).
         """
-        scores_by_peer = {}
-        for pid in self.engine.seat_order:
-            player = self.engine.players[pid]
-            left_n, right_n = self.engine.get_neighbors(pid)
-            scores_by_peer[pid] = calculate_player_score(player, left_n, right_n)
-
-        report = {
-            "type": "SCORE_REPORT",
-            "sender_id": self.local_peer_id,
-            "scores": scores_by_peer
-        }
-        self.received_reports[self.local_peer_id] = scores_by_peer
+        report = score_report_payload(self.compute_score(self.local_peer_id))
+        self.received_reports[self.local_peer_id] = report
         return report
 
     def register_peer_score_report(self, sender_id: str, peer_scores: dict):
@@ -228,44 +233,33 @@ class EndGameConsensusManager:
             missing = expected_peers - received_peers
             return False, f"Waiting for score reports from: {sorted(list(missing))}", {}
 
-        reference_scores = self.received_reports[self.local_peer_id]
-        mismatched_peers = []
-
-        for pid, scores in self.received_reports.items():
-            if scores != reference_scores:
-                mismatched_peers.append(pid)
+        mismatched_peers = self.mismatches()
 
         if mismatched_peers:
             return False, f"Score mismatch detected with peers: {mismatched_peers}", {}
 
         # Final ranking: Total VP descending, then remaining treasury coins as tiebreaker
         ranking = sorted(
-            reference_scores.items(),
-            key=lambda item: (item[1]["total"], item[1]["coins_tiebreaker"]),
+            ({"seat": seat, "total": self.received_reports[pid]["total"],
+              "coins": self.engine.players[pid].coins}
+             for seat, pid in enumerate(self.engine.seat_order)),
+            key=lambda row: (row["total"], row["coins"]),
             reverse=True
         )
 
-        # Determine winner(s) (shared victory only if both total VP and coins are tied)
-        top_total = ranking[0][1]["total"]
-        top_coins = ranking[0][1]["coins_tiebreaker"]
-        winners = [
-            pid for pid, sc in ranking
-            if sc["total"] == top_total and sc["coins_tiebreaker"] == top_coins
-        ]
-
+        # GAME_END payload shape from RFC 7WD-1 §8.3
         game_end_payload = {
-            "type": "GAME_END",
-            "consensus": True,
-            "winners": winners,
-            "standings": [
-                {
-                    "rank": idx + 1,
-                    "peer_id": pid,
-                    "total_points": sc["total"],
-                    "coins": sc["coins_tiebreaker"],
-                    "breakdown": sc
-                }
-                for idx, (pid, sc) in enumerate(ranking)
-            ]
+            "winner_seat": ranking[0]["seat"],
+            "final_scores": ranking
         }
         return True, "Consensus reached! Game finished.", game_end_payload
+
+    def mismatches(self) -> List[str]:
+        """Peers whose SCORE_REPORT disagrees with our own computation for them, or whose
+        total isn't the sum of the seven fields (both are cross-check failures, §8.3)."""
+        bad = []
+        for pid, report in self.received_reports.items():
+            expected = score_report_payload(self.compute_score(pid))
+            if report != expected or report.get("total") != sum(report.get(f, 0) for f in SCORE_FIELDS):
+                bad.append(pid)
+        return bad

@@ -99,5 +99,5 @@ GUILD_CARDS = [
     "Shipowners Guild",
     "Scientists Guild",
     "Builders Guild",
-    "Decorators Guild",
+    "Strategists Guild",
 ]

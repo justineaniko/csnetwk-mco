@@ -73,7 +73,9 @@ class Consensus:
         if payload.get("code") != "TIMEOUT" or "incident_id" not in payload:
             return
         incident_id = payload["incident_id"]
-        target = payload["offending_peer"]
+        target = payload.get("offending_peer")
+        if target is None:
+            return
         voter = pkt["sender_id"]
         if target in self.disconnected or target == self.layer.my_id:
             return

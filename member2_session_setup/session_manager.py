@@ -62,6 +62,8 @@ class SessionSetupManager:
         self.sent_seed_commit = False
         self.sent_seed_reveal = False
         self.sent_ring_confirm = False
+        self._early_commits: list[tuple[int, str]] = []        # SEED_COMMITs received while DISCOVERING
+        self._early_rings: list[tuple[int, dict]] = []         # RING_CONFIRMs received before our ring was derived
         self._stop_event = threading.Event()
         self._tick_thread: threading.Thread | None = None
 
@@ -134,7 +136,7 @@ class SessionSetupManager:
             return
         ack_payload: dict | None = None
         with self.lock:
-            if self.sm.state == PeerState.LOBBY_SEARCHING:
+            if self.sm.state == PeerState.LOBBY_SEARCHING or self.lobby.closed:
                 ack_payload = self.lobby.handle_start_vote(pkt["payload"])
         if ack_payload is not None:
             self._send_lobby_msg(MsgType.LOBBY_START_ACK, ack_payload)
@@ -209,6 +211,9 @@ class SessionSetupManager:
             started_at=now,
         )
         self._log(f"Entering SEEDING with live peers: {live_peers}")
+        for pid, commitment in self._early_commits:
+            self.ceremony.record_commit(pid, commitment)
+        self._early_commits.clear()
 
     def _on_seed_commit(self, pkt: dict, addr: tuple) -> None:
         sender = pkt["sender_id"]
@@ -216,6 +221,9 @@ class SessionSetupManager:
         with self.lock:
             if self.sm.state == PeerState.SEEDING and self.ceremony:
                 self.ceremony.record_commit(sender, commitment)
+            elif self.sm.state == PeerState.DISCOVERING:
+                # The sender finished its HELLO round first; keep this until we enter SEEDING.
+                self._early_commits.append((sender, commitment))
 
     def _on_seed_reveal(self, pkt: dict, addr: tuple) -> None:
         """Handle a SEED_REVEAL message from a peer, verifying the reveal against the previously received commitment and aborting if there is a mismatch"""
@@ -247,29 +255,39 @@ class SessionSetupManager:
         """Handle a RING_CONFIRM message from a peer, verifying it against the derived state and aborting if there is a mismatch"""
         sender = pkt["sender_id"]
         payload = pkt["payload"]
-        ring_mismatch = False
         with self.lock:
-            if self.sm.state == PeerState.SEEDING and self.ceremony:
-                if not self.ceremony.verify_ring_confirm(sender, payload):
-                    ring_mismatch = True
-                    self.sm.abort(ErrorCode.RING_MISMATCH.value)
-                else:
-                    self.ring_confirmed_peers.add(sender)
-                    if set(self.ceremony.live_peer_ids).issubset(self.ring_confirmed_peers):
-                        self.sm.transition(PeerState.DEALT)
-                        self._log("All RING_CONFIRM received -> state DEALT")
-
+            if self.sm.state != PeerState.SEEDING or not self.ceremony:
+                return
+            if not self.ceremony.derived_state:
+                # The sender derived the ring before we did; check it once we have ours (tick).
+                self._early_rings.append((sender, payload))
+                return
+            ring_mismatch = self._check_ring_confirm_locked(sender, payload)
         if ring_mismatch:
-            for pid in self._other_live_peers():
-                self.reliable.send_reliable(
-                    pid,
-                    int(MsgType.ERROR),
-                    {
-                        "code": ErrorCode.RING_MISMATCH.value,
-                        "offending_peer": sender,
-                        "detail": "RING_CONFIRM disagrees with derived state",
-                    },
-                )
+            self._send_ring_mismatch(sender)
+
+    def _check_ring_confirm_locked(self, sender: int, payload: dict) -> bool:
+        """Record one RING_CONFIRM; returns True on a genuine mismatch."""
+        if not self.ceremony.verify_ring_confirm(sender, payload):
+            self.sm.abort(ErrorCode.RING_MISMATCH.value)
+            return True
+        self.ring_confirmed_peers.add(sender)
+        if set(self.ceremony.live_peer_ids).issubset(self.ring_confirmed_peers) and self.sm.state == PeerState.SEEDING:
+            self.sm.transition(PeerState.DEALT)
+            self._log("All RING_CONFIRM received -> state DEALT")
+        return False
+
+    def _send_ring_mismatch(self, sender: int) -> None:
+        for pid in self._other_live_peers():
+            self.reliable.send_reliable(
+                pid,
+                int(MsgType.ERROR),
+                {
+                    "code": ErrorCode.RING_MISMATCH.value,
+                    "offending_peer": sender,
+                    "detail": "RING_CONFIRM disagrees with derived state",
+                },
+            )
 
     def _other_live_peers(self) -> list[int]:
         if not self.ceremony:
@@ -284,6 +302,7 @@ class SessionSetupManager:
         send_reveal: str | None = None
         send_ring: dict | None = None
         send_disconnect: str | None = None
+        ring_mismatch_from: list[int] = []
 
         with self.lock:
             state = self.sm.state
@@ -303,17 +322,19 @@ class SessionSetupManager:
                     self.sent_seed_commit = True
                     send_commit = self.ceremony.my_commitment_hex
 
-                if (now - self.ceremony.started_at) >= T_SEED_TIMEOUT:
-                    if not self.ceremony.all_commits_received():
+                if self.ceremony.all_commits_received() and self.ceremony.reveal_started_at is None:
+                    self.ceremony.reveal_started_at = now
+                if not self.ceremony.all_commits_received():
+                    if (now - self.ceremony.started_at) >= T_SEED_TIMEOUT:
                         missing = [p for p in self.ceremony.live_peer_ids if p not in self.ceremony.commits]
                         self.ceremony.drop_peers(missing)
-                    elif not self.ceremony.all_reveals_received():
+                elif not self.ceremony.all_reveals_received():
+                    if (now - self.ceremony.reveal_started_at) >= T_SEED_TIMEOUT:
                         missing = [p for p in self.ceremony.live_peer_ids if p not in self.ceremony.reveals]
                         self.ceremony.drop_peers(missing)
-
-                    if len(self.ceremony.live_peer_ids) < MIN_PLAYERS:
-                        self.sm.abort(DisconnectReason.QUORUM_LOST.value)
-                        send_disconnect = DisconnectReason.QUORUM_LOST.value
+                if len(self.ceremony.live_peer_ids) < MIN_PLAYERS:
+                    self.sm.abort(DisconnectReason.QUORUM_LOST.value)
+                    send_disconnect = DisconnectReason.QUORUM_LOST.value
 
                 if self.sm.state == PeerState.SEEDING:
                     if self.ceremony.all_commits_received() and not self.sent_seed_reveal:
@@ -335,6 +356,10 @@ class SessionSetupManager:
                             if set(self.ceremony.live_peer_ids).issubset(self.ring_confirmed_peers):
                                 self.sm.transition(PeerState.DEALT)
                                 self._log("All RING_CONFIRM received -> state DEALT")
+                        held, self._early_rings = self._early_rings, []
+                        for sender, payload in held:
+                            if self._check_ring_confirm_locked(sender, payload):
+                                ring_mismatch_from.append(sender)
 
         for action, data in lobby_actions:
             if action == "BROADCAST_PRESENCE":
@@ -356,6 +381,10 @@ class SessionSetupManager:
             for pid in self._other_live_peers():
                 self.reliable.send_reliable(pid, int(MsgType.RING_CONFIRM), send_ring)
 
+        for sender in ring_mismatch_from:
+            self._send_ring_mismatch(sender)
+
         if send_disconnect is not None:
+            # DISCONNECT is best-effort (§8.1), so it is sent without the reliability layer.
             for pid in list(self.reliable.channels.keys()):
-                self.reliable.send_reliable(pid, int(MsgType.DISCONNECT), {"reason": send_disconnect})
+                self.reliable.send_unreliable(pid, int(MsgType.DISCONNECT), {"reason": send_disconnect})
