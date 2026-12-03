@@ -1,4 +1,5 @@
 import time
+import threading
 
 PING = 0x15
 PONG = 0x16
@@ -25,3 +26,15 @@ class Pinger:
         rtt = (now_ms() - pkt["payload"]["echo_sent_at_ms"]) / 1000
         self.rtt[peer] = rtt
         self.last_pong[peer] = time.time()
+        if hasattr(self.layer, "update_rto"):
+            self.layer.update_rto(peer, rtt)   # section 10: seed RTO from measured RTT
+
+    def start(self, interval=2.0):
+        # ping every live peer every `interval` seconds so the RTT (and RTO) stays current
+        def loop():
+            while True:
+                for peer_id, channel in list(self.layer.channels.items()):
+                    if not channel.failed:
+                        self.ping(peer_id)
+                time.sleep(interval)
+        threading.Thread(target=loop, daemon=True).start()

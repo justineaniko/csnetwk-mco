@@ -122,14 +122,25 @@ class GameRulesEngine:
         self.current_turn: int = 1
         self.discard_pile: List[str] = []
         self.public_log: List[dict] = []
+        self.disconnected: set = set()   # peer_ids that left (section 11.3)
 
     def get_neighbors(self, peer_id: str) -> Tuple[PlayerState, PlayerState]:
         """Returns (left_neighbor, right_neighbor) based on seating order."""
         idx = self.seat_order.index(peer_id)
         n = len(self.seat_order)
-        left_id = self.seat_order[(idx - 1) % n]
-        right_id = self.seat_order[(idx + 1) % n]
+        left_idx, right_idx = (idx - 1) % n, (idx + 1) % n
+        # Section 11.3: a disconnected seat is skipped, so its two neighbors become adjacent
+        while self.seat_order[left_idx] in self.disconnected and left_idx != idx:
+            left_idx = (left_idx - 1) % n
+        while self.seat_order[right_idx] in self.disconnected and right_idx != idx:
+            right_idx = (right_idx + 1) % n
+        left_id = self.seat_order[left_idx]
+        right_id = self.seat_order[right_idx]
         return self.players[left_id], self.players[right_id]
+
+    def mark_disconnected(self, seat_or_peer):
+        """Section 11.3: leave this player out of later trading, military and scoring."""
+        self.disconnected.add(self._peer(seat_or_peer))
 
     def validate_action(
         self,
@@ -338,7 +349,10 @@ class GameRulesEngine:
         except (ValueError, IndexError):
             return False
         ok, _, pay = self.validate_action(pid, "BUILD_CARD", cid)
-        return ok and pay["bank_cost"] == 0 and pay["pay_left"] == 0 and pay["pay_right"] == 0
+        if ok and pay["bank_cost"] == 0 and pay["pay_left"] == 0 and pay["pay_right"] == 0:
+            return True
+        # Olympia side A, 2nd stage: one free build per Age
+        return self.validate_action(pid, "BUILD_CARD", cid, use_free_olympia=True)[0]
 
     def trade_plan(self, seat_or_peer, action: str, card=None) -> List[dict]:
         """Resources this player must buy for a BUILD / WONDER_STAGE, from the cheapest
@@ -391,6 +405,8 @@ class GameRulesEngine:
         conflicts_result = {}
 
         for pid in self.seat_order:
+            if pid in self.disconnected:
+                continue
             player = self.players[pid]
             left_n, right_n = self.get_neighbors(pid)
             my_shields = shields_map[pid]

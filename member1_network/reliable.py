@@ -1,6 +1,7 @@
 import time
 import threading
-from packet import pack_packet
+import struct
+from packet import pack_packet, HEADER_FORMAT, HEADER_SIZE, TYPE_NAMES
 
 RTO_INIT = 0.2
 RTO_MAX = 3.2
@@ -15,6 +16,9 @@ class Channel:
         self.pending = None   # message waiting for an ACK
         self.queue = []       # messages waiting their turn
         self.rto = RTO_INIT
+        self.base_rto = RTO_INIT   # seeded from measured RTT (PING/PONG), section 10
+        self.srtt = None
+        self.rttvar = 0.0
         self.retries = 0
         self.expected = 1     # next seq expected to receive
         self.last_delivered = 0
@@ -30,7 +34,9 @@ class ReliableLayer:
         self.lock = threading.Lock()
         self.handlers = {}
         self.on_channel_failed = None
+        self.on_malformed = None   # function(peer_id, detail), set by ErrorReporter
         udp.on_receive = self.on_packet
+        udp.on_malformed = self.on_bad_packet
 
         def loop():
              while True:
@@ -82,6 +88,46 @@ class ReliableLayer:
             if self.on_channel_failed:
                 self.on_channel_failed(peer_id)
 
+    def update_rto(self, peer_id, rtt):
+        # Same idea as TCP (RFC 6298): smoothed RTT + 4 x variation, kept between 0.1 s and RTO_MAX
+        with self.lock:
+            channel = self.channels.get(peer_id)
+            if channel is None:
+                return
+            if channel.srtt is None:
+                channel.srtt = rtt
+                channel.rttvar = rtt / 2
+            else:
+                channel.rttvar = 0.75 * channel.rttvar + 0.25 * abs(channel.srtt - rtt)
+                channel.srtt = 0.875 * channel.srtt + 0.125 * rtt
+            channel.base_rto = min(max(channel.srtt + 4 * channel.rttvar, 0.1), RTO_MAX)
+            if channel.pending is None:
+                channel.rto = channel.base_rto
+
+    def report_malformed(self, peer_id, detail):
+        print("[malformed]", "peer", peer_id, detail)
+        if self.on_malformed:
+            self.on_malformed(peer_id, detail)
+
+    def on_bad_packet(self, data, addr):
+        # Header is fine but the JSON payload isn't: ACK it (so it isn't resent) and report it once
+        try:
+            header = struct.unpack(HEADER_FORMAT, data[:HEADER_SIZE])
+        except struct.error:
+            return
+        ptype, session_id, sender, seq = header[1], header[4], header[5], header[7]
+        with self.lock:
+            channel = self.channels.get(sender)
+            if session_id != self.session_id or channel is None:
+                return
+            if ptype not in UNRELIABLE:
+                if seq != channel.expected:
+                    return
+                channel.last_delivered = seq
+                channel.expected += 1
+                self.send_ack(channel)
+        self.report_malformed(sender, TYPE_NAMES.get(ptype, hex(ptype)) + ": payload is not valid JSON")
+
     def register (self, ptype, handler):
         self.handlers[ptype] = handler
 
@@ -101,7 +147,7 @@ class ReliableLayer:
             if pkt["flags"] & 1 and channel.pending is not None:
                 if pkt["ack"] >= channel.pending[0]:
                     channel.pending = None
-                    channel.rto = RTO_INIT
+                    channel.rto = channel.base_rto
                     channel.retries = 0
                     self.try_transmit(channel)
 
@@ -127,9 +173,18 @@ class ReliableLayer:
                 self.send_ack(channel)
         for p in to_deliver:
             handler = self.handlers.get(p["ptype"])
+            name = TYPE_NAMES.get(p["ptype"], hex(p["ptype"]))
+            if handler is None and p["ptype"] not in TYPE_NAMES:
+                self.report_malformed(p["sender_id"], "unknown message type " + name)
+                continue
+            if not isinstance(p["payload"], dict):
+                self.report_malformed(p["sender_id"], name + ": payload is not a JSON object")
+                continue
             if handler:
                 try:
                     handler(p, addr)
+                except KeyError as e:   # a required field is missing from the payload
+                    self.report_malformed(p["sender_id"], name + ": missing field " + str(e))
                 except Exception as e:
                     print("[handler error]", type(e).__name__, e)
 

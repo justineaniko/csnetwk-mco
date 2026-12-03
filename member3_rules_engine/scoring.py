@@ -260,6 +260,8 @@ class EndGameConsensusManager:
         bad = []
         for pid, report in self.received_reports.items():
             expected = score_report_payload(self.compute_score(pid))
-            if report != expected or report.get("total") != sum(report.get(f, 0) for f in SCORE_FIELDS):
+            fields = SCORE_FIELDS + ("total",)   # other fields MUST be ignored (8.3)
+            if any(report.get(f) != expected[f] for f in fields) or \
+                    report.get("total") != sum(report.get(f, 0) for f in SCORE_FIELDS):
                 bad.append(pid)
         return bad

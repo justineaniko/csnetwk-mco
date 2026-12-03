@@ -15,6 +15,7 @@ class UdpSocket:
             self.verbose = verbose
             self.handlers = {}
             self.on_receive = None
+            self.on_malformed = None   # function(data, addr) for a good header with a bad payload
 
     def send_to(self, addr, data):
         self.log("SEND", unpack_packet(data), addr)
@@ -36,6 +37,8 @@ class UdpSocket:
                        break             # socket was closed
                   pkt = unpack_packet(data)
                   if pkt is None:
+                       if self.on_malformed:
+                            self.on_malformed(data, addr)
                        continue
                   self.log("RECV", pkt, addr)
                   try:
