@@ -40,7 +40,7 @@ from ping import Pinger
 from errors import ErrorReporter
 from consensus import Consensus
 from member2_session_setup.session_manager import SessionSetupManager  # Member 2
-from member2_session_setup.constants import PeerState
+from member2_session_setup.constants import PeerState, MIN_PLAYERS, T_SCORE_TIMEOUT
 import cards_db                                                       # Member 3
 from rules_engine import GameRulesEngine
 from scoring import EndGameConsensusManager
@@ -108,6 +108,7 @@ class GameNet:
         self.gone = set()                           # seats marked DISCONNECTED (Member 4 reads this)
         self.misses = collections.Counter()         # consecutive missed CARD_COMMIT barriers per seat
         self.current = None                         # (age, turn) we're playing; set by our CARD_COMMIT
+        self.last_pass = None                       # (seat, payload) of our latest HAND_PASS
         for name in QUEUED:
             layer.register(MSG_TYPES[name], lambda pkt, addr, name=name: self._receive(name, pkt))
         layer.register(MSG_TYPES["RESOURCE_QUERY"], self._on_resource_query)
@@ -140,7 +141,18 @@ class GameNet:
             seat = self.peer_to_seat.get(peer_id)
             if seat is not None:
                 self.gone.add(seat)
+            resend = None
+            if self.last_pass and self.last_pass[0] == seat:
+                # We passed our hand to a player who left just after: the hand would be lost and
+                # the next live seat would wait for nothing. Pass it to that seat instead (11.3).
+                payload = self.last_pass[1]
+                to, _ = draft_engine.get_pass_neighbors(self.my_seat, len(self.seat_to_peer),
+                                                        payload["age"], self.gone)
+                if to != self.my_seat:
+                    resend = (to, payload)
             self.cv.notify_all()
+        if resend:
+            self.send(resend[0], "HAND_PASS", resend[1])
 
     def report_timeout(self, seat):
         """A neighbour didn't answer RESOURCE_QUERY twice: start the disconnect vote (§7.9)."""
@@ -148,9 +160,15 @@ class GameNet:
 
     # ---- the API draft_engine.py calls
     def send(self, seat, name, payload):
+        if name == "HAND_PASS":
+            self.last_pass = (seat, payload)
         self.layer.send_reliable(self.seat_to_peer[seat], MSG_TYPES[name], payload)
 
     def broadcast(self, name, payload):
+        if name == "ERROR":   # through Member 1's reporter, so it's also logged locally
+            self.game.reporter.send_error(payload["code"], payload["offending_peer"], payload.get("detail", ""),
+                                          incident_id=payload.get("incident_id"))
+            return
         if name == "CARD_COMMIT":
             self.current = (payload["age"], payload["turn"])
         if name == "ACTION_ANNOUNCE":
@@ -193,6 +211,9 @@ class GameNet:
         with self.cv:
             while True:
                 if name == "HAND_PASS" and seat in self.gone:
+                    payload = self._take(name, self.seat_to_peer[seat])   # sent just before leaving?
+                    if payload is not None:
+                        return payload
                     seat = self._live_replacement(seat)   # the neighbour left: take the hand from the next one
                     if seat == self.my_seat:
                         return None
@@ -222,10 +243,17 @@ class GameNet:
                     break
                 self.cv.wait(left)
             missing = [s for s in self.seat_to_peer if s != self.my_seat and s not in self.gone and s not in got]
+            if name == "ACTION_ANNOUNCE":
+                for s in self.gone:
+                    payload = self._take(name, self.seat_to_peer[s])
+                    if payload is not None:
+                        got[s] = payload
         if missing:
             print(f"\n[!] no {name} from seat(s) {missing} within {timeout:.0f}s")
         if name == "CARD_COMMIT":
             self._count_misses(got)
+        if name == "CARD_REVEAL":
+            self.game.check_reveals(got)
         if name == "ACTION_ANNOUNCE":
             # Member 4 checks these next; they're applied when it starts waiting for HAND_PASS.
             self.pending_turn = dict(got)
@@ -282,6 +310,7 @@ class Game:
         self.turn = 1
         self.engine = None
         self.my_pick = (None, None)
+        self.use_olympia = False       # this turn's BUILD uses Olympia A's free build
 
     # -------- setup
     def _player_count(self):
@@ -323,6 +352,9 @@ class Game:
         self.engine = GameRulesEngine([self.peer_names[s] for s in range(self.k)], wonders)
         self.scores = EndGameConsensusManager(self.engine, self.me)
         self.net.attach(self.my_seat, self.seat_to_peer, self)
+        self.reporter.peer_of = dict(self.seat_to_peer)                       # ERROR offending_peer = seat
+        self.reporter.seat_of = {p: s for s, p in self.seat_to_peer.items()}
+        self.pinger.start()                                                   # RTT samples seed each RTO
 
         print(f"\n=== Game ready: {self.k} players ===")
         for s in range(self.k):
@@ -337,13 +369,21 @@ class Game:
             print(f"  ({card_name} isn't in the card database, so it can only be discarded.)")
             return False
         ok, msg, _ = self.engine.validate_action(self.me, "BUILD_CARD", cid)
+        if not ok and self.engine.validate_action(self.me, "BUILD_CARD", cid, use_free_olympia=True)[0]:
+            print("  (Olympia: building this for free - your once-per-Age free build)")
+            self.use_olympia = True
+            return True
         if not ok:
             print(f"  {msg}")
+        elif any(t["neighbor_seat"] in self.net.gone for t in self._trade_plan(card_name, "BUILD")):
+            print("  you'd need to buy from a player who left the game")
+            return False
         return ok
 
     def _pick(self, hand):
         self._show_status()
         while True:
+            self.use_olympia = False
             card, action = draft_engine.get_choice(hand, self._can_afford)
             if action == "WONDER_STAGE":
                 ok, msg, _ = self.engine.validate_action(self.me, "BUILD_WONDER", PLACEHOLDER_CARD)
@@ -355,6 +395,8 @@ class Game:
 
     def _trade_plan(self, card_name, action):
         """Which resources to buy from which neighbour seat (Member 3 finds the cheapest split)."""
+        if action == "BUILD" and self.use_olympia:
+            return []
         plan = self.engine.trade_plan(self.me, action, card_name if action == "BUILD" else None)
         left = (self.my_seat - 1) % self.k
         right = (self.my_seat + 1) % self.k
@@ -363,7 +405,7 @@ class Game:
 
     def _coin_cost(self, card_name):
         cid = card_id(self.age, card_name)
-        if cid is None:
+        if cid is None or self.use_olympia:
             return 0
         _, _, pay = self.engine.validate_action(self.me, "BUILD_CARD", cid)
         return pay.get("bank_cost", 0)
@@ -375,13 +417,20 @@ class Game:
         """Apply every seat's ACTION_ANNOUNCE for this turn to Member 3's engine."""
         actions = []
         for seat, a in sorted(announces.items()):
-            if not a or seat in self.net.gone:
+            if not a:
                 continue
             pid = self.peer_names[seat]
             kind = a.get("action")
             if kind == "BUILD":
-                cid = card_id(self.age, a.get("card_id"))
-                actions.append({"peer_id": pid, "action": "BUILD_CARD", "card_id": cid or PLACEHOLDER_CARD})
+                cid = card_id(self.age, a.get("card_id")) or PLACEHOLDER_CARD
+                act = {"peer_id": pid, "action": "BUILD_CARD", "card_id": cid}
+                cost = a.get("cost_paid") or {}
+                if not cost.get("coins") and not cost.get("resources_bought"):
+                    # announced as free: if it isn't a chain / free card, it's Olympia A's free build
+                    ok, _, pay = self.engine.validate_action(pid, "BUILD_CARD", cid)
+                    if not (ok and pay["bank_cost"] == 0 and pay["pay_left"] == 0 and pay["pay_right"] == 0):
+                        act["use_olympia"] = True
+                actions.append(act)
             elif kind == "WONDER_STAGE":
                 actions.append({"peer_id": pid, "action": "BUILD_WONDER", "card_id": PLACEHOLDER_CARD})
             else:
@@ -389,11 +438,15 @@ class Game:
                 actions.append({"peer_id": pid, "action": "DISCARD", "card_id": own or PLACEHOLDER_CARD})
         legal = []
         for act in actions:
-            ok, msg, _ = self.engine.validate_action(act["peer_id"], act["action"], act["card_id"])
+            ok, msg, _ = self.engine.validate_action(act["peer_id"], act["action"], act["card_id"],
+                                                     act.get("use_olympia", False))
             if ok:
                 legal.append(act)
             else:
                 print(f"\n[!] ignoring illegal move by {act['peer_id']}: {msg}")
+                if act["peer_id"] != self.me:
+                    self.reporter.send_error("MALFORMED_MESSAGE", self.peer_names_inv(act["peer_id"]),
+                                             f"ACTION_ANNOUNCE is not a legal move: {msg}")
         self.engine.apply_turn_actions(legal)
         for act in legal:
             if act["peer_id"] != self.me:
@@ -402,14 +455,38 @@ class Game:
                 print(f"  {act['peer_id']} {what}")
         self.turn += 1
 
+    def check_reveals(self, reveals):
+        """7.9: a revealed BUILD must have been affordable from public info at COMMIT time."""
+        for seat, r in reveals.items():
+            if r.get("action") != "BUILD" or seat in self.net.gone:
+                continue
+            pid = self.peer_names[seat]
+            cid = card_id(self.age, r.get("card_id"))
+            ok = cid is not None and (self.engine.validate_action(pid, "BUILD_CARD", cid)[0] or
+                                      self.engine.validate_action(pid, "BUILD_CARD", cid, use_free_olympia=True)[0])
+            if not ok:
+                self.reporter.send_error("MALFORMED_MESSAGE", seat,
+                                         f"CARD_REVEAL BUILD {r.get('card_id')} is not affordable")
+
     def _age_end(self, age):
         payload = self.engine.age_end_payload(self.me, age)
         self.layer.broadcast_reliable(MSG_TYPES["AGE_END"], payload)
+        # AGE_END barrier: a player is in this Age's military only if its AGE_END arrived.
+        # Every peer sees the same broadcasts, so every peer excludes the same players (11.3).
+        end = time.time() + 2 * draft_engine.T_TURN_TIMEOUT
+        while time.time() < end and not all(self.seat_to_peer[s] in self.age_end_reports[age]
+                                            for s in range(self.k) if s != self.my_seat and s not in self.net.gone):
+            time.sleep(0.1)
+        for s in range(self.k):
+            if s != self.my_seat and self.seat_to_peer[s] not in self.age_end_reports[age]:
+                self.engine.mark_disconnected(self.peer_names[s])
+                if s not in self.net.gone:
+                    print(f"[!] no AGE_END from seat {s}")
+                    self.consensus.mark_disconnected(self.seat_to_peer[s])
         result = self.engine.resolve_age_end()
         print(f"\n=== End of Age {age}: military ===")
         for pid, r in result["military_results"].items():
             print(f"  {pid}: {r['shields']} shields, tokens {r['tokens_gained']}, military total {r['total_military_score']}")
-        time.sleep(1.0)
         for peer, report in self.age_end_reports[age].items():
             seat = self.net.peer_to_seat.get(peer)
             if seat is None or seat in self.net.gone:
@@ -424,19 +501,37 @@ class Game:
     def _peer_left(self, peer_id):
         print(f"\n[!] peer {peer_id} left the game")
         self.net.peer_left(peer_id)
+        if not self.engine:
+            return                                     # still in setup: Member 2 handles it
+        # (Member 3's engine drops them at the next AGE_END / SCORE_REPORT barrier, which every
+        #  peer observes identically, so everyone's military and scores stay the same)
+        if len(self.consensus.live_peers()) + 1 < MIN_PLAYERS:
+            # Section 11.3: fewer than min_players left -> broadcast DISCONNECT and halt
+            print(f"\nFewer than {MIN_PLAYERS} players left: the game is aborted.")
+            self.consensus.quit("QUORUM_LOST")
+            time.sleep(0.5)
+            os._exit(1)
 
     # -------- end of game (Member 3's EndGameConsensusManager)
     def finish(self):
         report = self.scores.generate_local_score_report()
         self.layer.broadcast_reliable(MSG_TYPES["SCORE_REPORT"], report)
         live = [s for s in range(self.k) if s not in self.net.gone]
-        end = time.time() + 5
+        end = time.time() + T_SCORE_TIMEOUT
         while time.time() < end and not all(self.seat_to_peer[s] in self.score_reports
                                             for s in live if s != self.my_seat):
             time.sleep(0.1)
+        for s in live:
+            if s != self.my_seat and self.seat_to_peer[s] not in self.score_reports:
+                # 7.11: no SCORE_REPORT within T_SCORE_TIMEOUT -> DISCONNECTED, left out of GAME_END
+                print(f"[!] no SCORE_REPORT from seat {s} within {T_SCORE_TIMEOUT:.0f}s")
+                self.consensus.mark_disconnected(self.seat_to_peer[s])
+        # in GAME_END = whoever's SCORE_REPORT arrived (the same set on every peer), plus us
+        live = [s for s in range(self.k) if s == self.my_seat or self.seat_to_peer[s] in self.score_reports]
         for peer, rep in list(self.score_reports.items()):
             self.scores.register_peer_score_report(self.peer_names[self.net.peer_to_seat[peer]], rep)
-        for pid in self.scores.mismatches():
+        bad = self.scores.mismatches()
+        for pid in bad:
             seat = self.peer_names_inv(pid)
             self.reporter.send_error("SCORE_MISMATCH", seat, "SCORE_REPORT disagrees with my computation")
 
@@ -448,7 +543,11 @@ class Game:
             rows.append({"seat": s, "total": total, "coins": self.engine.players[pid].coins})
         rows.sort(key=lambda r: (r["total"], r["coins"]), reverse=True)
         game_end = {"winner_seat": rows[0]["seat"], "final_scores": rows}
-        self.layer.broadcast_reliable(MSG_TYPES["GAME_END"], game_end)
+        if bad:
+            # 7.11 / 8.3: GAME_END is sent only once every SCORE_REPORT agrees
+            print(f"\n[!] SCORE_REPORT mismatch from {bad}: the session can't close, GAME_END not sent")
+        else:
+            self.layer.broadcast_reliable(MSG_TYPES["GAME_END"], game_end)
 
         print("\n=== Final scores ===")
         cols = ["military", "treasury", "wonder", "civilian", "scientific", "commercial", "guilds", "total"]

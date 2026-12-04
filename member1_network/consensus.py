@@ -62,7 +62,7 @@ class Consensus:
             return
         incident_id = new_incident_id()
         self.record_vote(incident_id, self.layer.my_id, peer_id)
-        self.reporter.send_error("TIMEOUT", peer_id, "no response", incident_id = incident_id)
+        self.reporter.send_error("TIMEOUT", self.reporter.to_seat(peer_id), "no response", incident_id = incident_id)
         self.check_votes(incident_id)
 
     def on_channel_failed(self, peer_id):
@@ -76,6 +76,7 @@ class Consensus:
         target = payload.get("offending_peer")
         if target is None:
             return
+        target = self.reporter.to_peer(target)
         voter = pkt["sender_id"]
         if target in self.disconnected or target == self.layer.my_id:
             return
@@ -100,5 +101,5 @@ class Consensus:
             self.ping_check(incident_id, target, 2)
             return
         self.record_vote(incident_id, self.layer.my_id, target)
-        self.reporter.send_error("TIMEOUT", target, "no response", incident_id=incident_id)
+        self.reporter.send_error("TIMEOUT", self.reporter.to_seat(target), "no response", incident_id=incident_id)
         self.check_votes(incident_id)
