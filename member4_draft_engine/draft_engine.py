@@ -1,7 +1,7 @@
 import hashlib
 import secrets
 
-T_TURN_TIMEOUT = 8.0
+T_TURN_TIMEOUT = 15.0
 VALID_ACTION = {"BUILD", "WONDER_STAGE", "DISCARD"}
 
 # === [1] Terminal UI ===

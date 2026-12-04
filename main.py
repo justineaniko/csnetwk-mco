@@ -4,6 +4,7 @@ main.py - runs one 7WD game, gluing the four members' parts together.
     python3 main.py --room cs-netwk-w3 --name Justine
     python3 main.py --room test --name P1 --host 127.0.0.1      # several players on one computer
     python3 main.py --room test --name P1 --verbose              # print every packet
+    python3 main.py --room test --name P1 --verbose --show-pings # ...including the PING/PONG every 2 s
 
 Flow:
   1. Member 2: lobby on UDP 7777, HELLO, seed ceremony  -> seats, wonders, hands
@@ -280,6 +281,8 @@ class Game:
         # ---- Member 1 + Member 2: sockets, reliable layer, session setup
         self.lobby_udp = UdpSocket(7777, verbose=args.verbose, reuse=True)
         self.game_udp = UdpSocket(0, verbose=args.verbose)
+        if not args.show_pings:
+            self.game_udp.hidden = {0x15, 0x16}
         self.layer = ReliableLayer(self.game_udp, 0, b"\x00" * 16)
         self.setup = SessionSetupManager(
             lobby_udp=self.lobby_udp, game_udp=self.game_udp, reliable_layer=self.layer,
@@ -620,6 +623,7 @@ def main(argv=None):
     ap.add_argument("--name", required=True, help="your display name")
     ap.add_argument("--host", help="your IP address (default: detected automatically)")
     ap.add_argument("--verbose", action="store_true", help="print every packet sent and received")
+    ap.add_argument("--show-pings", action="store_true", help="with --verbose, also print the PING/PONG sent every 2 s")
     args = ap.parse_args(argv)
 
     game = Game(args)

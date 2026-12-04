@@ -16,6 +16,7 @@ class UdpSocket:
             self.handlers = {}
             self.on_receive = None
             self.on_malformed = None   # function(data, addr) for a good header with a bad payload
+            self.hidden = set()
 
     def send_to(self, addr, data):
         self.log("SEND", unpack_packet(data), addr)
@@ -56,7 +57,7 @@ class UdpSocket:
         self.handlers[ptype] = handler
 
     def log(self, direction, pkt, addr):
-        if not self.verbose or pkt is None:
+        if not self.verbose or pkt is None or pkt["ptype"] in self.hidden:
             return
         name = TYPE_NAMES.get(pkt["ptype"], "UNKNOWN")
         print(direction, name, "addr=", addr, "sender=", pkt["sender_id"], "seq=", pkt["seq"], "ack=", pkt["ack"], pkt["payload"])
