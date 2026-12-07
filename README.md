@@ -43,7 +43,7 @@ Each player runs the following command on their own computer, using the same roo
 python3 main.py --room test --name YourName
 ```
 
-It is worth mentioning that the `--host` option should be omitted in this case so that the program uses the network address of the computer. If the peers cannot find each other, the firewall should be set to allow incoming connections for Python. The two options cannot be mixed, since players started with `--host 127.0.0.1` can only reach other players on the same computer.
+It is worth mentioning that the `--host` option should be omitted in this case so that the program uses the network address of the computer. If the peers cannot find each other, the firewall should be set to allow incoming connections for Python. The two options cannot be mixed, since players who started with `--host 127.0.0.1` can only reach other players on the same computer.
 
 ### Command-Line Options
 
@@ -102,3 +102,8 @@ Each line of the output should end in `passed`. The program was also tested thro
 
 - The special abilities of Halicarnassus (building from the discard pile) and Babylon side B (playing the seventh card of an Age) are not implemented. The specification does not define a message for either ability, and Section 7.8 keeps discarded cards secret, so no peer is able to know the contents of the discard pile. Both wonders can still build their stages, and all other effects of those stages are counted.
 - If a hand from a neighboring player does not arrive within eight seconds, the player keeps their current cards so that the game does not freeze. This situation only occurs when the connection of a neighbor has already failed.
+
+## AI Declaration
+
+- AI was used to help debug errors in the code, specifically recurring loops and minor runtime bugs.
+- AI was used to help write the readme
